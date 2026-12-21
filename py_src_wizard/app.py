@@ -39,7 +39,7 @@ except Exception:
     HAS_WEBVIEW = False
 
 APP_TITLE = '云盘挂载向导'
-APP_VERSION = '1.0.2'
+APP_VERSION = '1.0.3'
 PROJECT_AUTHOR = '陈嘉明'
 PROJECT_GITHUB = 'https://github.com/cjm2004/WindowsMountTool'
 
@@ -987,26 +987,47 @@ def unmount_all(root, emit, timeout=45):
 
 
 def apply_item_edit(root, old_item, new_item, emit, timeout=45):
-    """保存编辑后的方案；若旧方案正在挂载，则停止旧实例并按新配置自动重新挂载。"""
+    """保存新增或编辑后的方案；若旧方案正在挂载，则停止旧实例并按新配置自动重新挂载。"""
     with acquire_mount_lock(root, timeout):
         settings = load_settings(root)
+        items = settings.setdefault('items', [])
         replaced = False
+        is_new = False
         active = True
-        for idx, raw in enumerate(settings.get('items', [])):
+        for idx, raw in enumerate(items):
             if raw.get('id') == old_item.id:
                 active = bool(raw.get('active', True))
                 merged = new_item.to_dict()
                 merged['active'] = active
-                settings['items'][idx] = merged
+                items[idx] = merged
                 replaced = True
                 break
         if not replaced:
-            return {'msg': '方案不存在，可能已被删除'}
+            if old_item.name:
+                # 已有名称说明是在编辑一个已经被删除的方案，不自动复活
+                return {'msg': '方案不存在，可能已被删除'}
+            # 新建方案：old_item 只是带临时 id 的空占位，追加到配置中
+            is_new = True
+            merged = new_item.to_dict()
+            merged['active'] = True
+            if any(i.get('id') == new_item.id for i in items):
+                merged['id'] = uuid.uuid4().hex
+                new_item.id = merged['id']
+            new_drive = str(new_item.drive).rstrip(':').upper()
+            for raw in items:
+                if not raw.get('enabled', True):
+                    continue
+                if str(raw.get('drive', '')).rstrip(':').upper() == new_drive:
+                    raise RuntimeError(
+                        f'盘符 {new_drive}: 已被方案“{raw.get("name", "")}”占用，请选择其他盘符'
+                    )
+            items.append(merged)
         save_settings(root, settings)
         write_rclone_config(root, settings)
 
-        mounted_now = drive_ready(old_item.drive) or bool(rclone_owner_pids(root, old_item))
-        if not mounted_now:
+        if is_new:
+            return {'msg': f'已保存方案：{new_item.name}'}
+        if not (drive_ready(old_item.drive) or rclone_owner_pids(root, old_item)):
             return {'msg': f'已保存方案：{new_item.name}'}
 
         emit(f'检测到 {old_item.drive}: 正在挂载，正在按新配置重新挂载…')
