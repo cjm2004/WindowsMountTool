@@ -81,6 +81,26 @@ def schtasks_exists(name):
     return result.returncode == 0
 
 
+def _retry_io(action, attempts=20, delay=0.7):
+    """文件复制/替换可能被安全软件扫描或短暂占用挡住（WinError 5/32），重试直到成功。"""
+    last_error = None
+    for _ in range(attempts):
+        try:
+            return action()
+        except OSError as exc:
+            last_error = exc
+            time.sleep(delay)
+    raise last_error
+
+
+def copy_file_with_retry(src, dst):
+    _retry_io(lambda: shutil.copyfile(src, dst))
+
+
+def replace_file_with_retry(src, dst):
+    _retry_io(lambda: os.replace(src, dst))
+
+
 def _powershell_encoded(command):
     import base64
     return base64.b64encode(command.encode('utf-16le')).decode('ascii')
@@ -231,28 +251,29 @@ def do_install(target, emit, progress):
         raise RuntimeError('安装包损坏：缺少主程序文件')
     staged = target / 'mount_wizard.exe'
     tmp = target / 'mount_wizard.exe.new'
-    shutil.copyfile(wizard_src, tmp)
-    os.replace(tmp, staged)
+    # 刚写入的大 exe 可能正被安全软件扫描/短暂占用，直接替换会报“拒绝访问”，带重试
+    copy_file_with_retry(wizard_src, tmp)
+    replace_file_with_retry(tmp, staged)
 
     notices = payload / 'THIRD_PARTY_NOTICES.txt'
     if notices.exists():
-        shutil.copyfile(notices, target / 'THIRD_PARTY_NOTICES.txt')
+        copy_file_with_retry(notices, target / 'THIRD_PARTY_NOTICES.txt')
 
     # 同时把 WinFsp MSI 复制到安装目录，供 mount_wizard 后续按需重新安装 WinFsp
     wpfsp_msi_src = payload / 'winfsp.msi'
     if wpfsp_msi_src.exists():
         (target / 'tools').mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(wpfsp_msi_src, target / 'tools' / 'winfsp.msi')
+        copy_file_with_retry(wpfsp_msi_src, target / 'tools' / 'winfsp.msi')
 
     # 释放独立的卸载程序 uninstall.exe（双击即卸载，无需参数）
     uninstaller_src = payload / 'uninstall.exe'
     if uninstaller_src.exists():
-        shutil.copyfile(uninstaller_src, target / 'uninstall.exe')
+        copy_file_with_retry(uninstaller_src, target / 'uninstall.exe')
 
     setup_copy = target / 'CloudMountSetup.exe'
     self_path = Path(sys.executable).resolve() if frozen() else Path(__file__).resolve()
     if self_path.suffix.lower() == '.exe' and self_path != setup_copy:
-        shutil.copyfile(self_path, setup_copy)
+        copy_file_with_retry(self_path, setup_copy)
     progress(3 / steps_total)
 
     winfsp_newly = False
