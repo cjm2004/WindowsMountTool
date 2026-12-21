@@ -11,6 +11,7 @@
 """
 import ctypes
 from ctypes import wintypes
+import json
 import os
 import queue
 import shutil
@@ -28,7 +29,7 @@ from ui_theme import Theme
 
 APP_TITLE = '云盘挂载向导 · 安装程序'
 APP_NAME = '云盘挂载向导'
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 DEFAULT_DIR = r'C:\Program Files\mount'
 TASK_MOUNT = 'CloudDriveMount'
 TASK_HEALTH = 'CloudDriveHealth'
@@ -209,6 +210,11 @@ def do_install(target, emit, progress):
 
     emit('正在检查运行中的程序…')
     subprocess.run(['taskkill.exe', '/IM', 'mount_wizard.exe', '/F'], capture_output=True, **hidden_kwargs())
+    # 旧版本可能由 SYSTEM 计划任务启动了 rclone 挂载，普通权限下无法结束；
+    # 安装/升级时统一清理，安装完成后由新的用户级任务或用户手动重新挂载。
+    subprocess.run(['taskkill.exe', '/IM', 'rclone.exe', '/F', '/T'], capture_output=True, **hidden_kwargs())
+    # Alist 也占用 runtime/tools/alist.exe，不结束会导致旧工具目录删不掉、新工具释放失败
+    subprocess.run(['taskkill.exe', '/IM', 'alist.exe', '/F', '/T'], capture_output=True, **hidden_kwargs())
     time.sleep(0.6)
     progress(1 / steps_total)
 
@@ -292,7 +298,9 @@ def do_install(target, emit, progress):
             [str(exe), '--prepare-runtime'], capture_output=True, timeout=300, **hidden_kwargs()
         )
         if result.returncode != 0 or not (runtime_tools / 'alist.exe').exists() or not (runtime_tools / 'rclone.exe').exists():
-            raise RuntimeError(f'运行时工具初始化失败（代码 {result.returncode}）')
+            detail = (result.stderr or result.stdout or b'').decode('utf-8', errors='replace').strip()
+            suffix = f'：{detail[-200:]}' if detail else ''
+            raise RuntimeError(f'运行时工具初始化失败（代码 {result.returncode}）{suffix}')
 
     emit('正在创建快捷方式…')
     make_shortcut(common_desktop() / LNK_NAME, exe, target)
@@ -303,17 +311,30 @@ def do_install(target, emit, progress):
     write_uninstall_registry(target)
     progress(7 / steps_total)
 
-    if schtasks_exists(TASK_MOUNT) or schtasks_exists(TASK_HEALTH):
-        emit('检测到旧版自动维护任务，正在更新到新程序…')
-        common = ['/RU', 'SYSTEM', '/RL', 'HIGHEST', '/F']
-        commands = [
-            ['schtasks.exe', '/Create', '/TN', TASK_MOUNT, '/SC', 'ONLOGON', '/TR', f'"{exe}" --startup'] + common,
-            ['schtasks.exe', '/Create', '/TN', TASK_HEALTH, '/SC', 'MINUTE', '/MO', '3', '/TR', f'"{exe}" --health'] + common,
-        ]
-        for command in commands:
-            result = subprocess.run(command, capture_output=True, **hidden_kwargs())
-            if result.returncode != 0:
-                emit(f'警告：计划任务 {command[command.index("/TN") + 1]} 更新失败，可稍后在向导中重新安装。')
+    emit('正在配置登录自动挂载与健康检查任务…')
+    task_result = target / 'runtime' / 'logs' / 'task_install.json'
+    try:
+        task_result.unlink(missing_ok=True)
+    except OSError:
+        pass
+    task_error = ''
+    task_ok = False
+    try:
+        subprocess.run(
+            [str(exe), '--install-tasks', '--result', str(task_result)],
+            capture_output=True, timeout=180, **hidden_kwargs()
+        )
+        if task_result.exists():
+            data = json.loads(task_result.read_text(encoding='utf-8'))
+            task_ok = bool(data.get('ok'))
+            task_error = str(data.get('error') or '')
+            task_result.unlink(missing_ok=True)
+        else:
+            task_error = '未返回任务安装结果'
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        task_error = str(exc)
+    if not task_ok:
+        emit(f'警告：自动挂载任务安装失败（{task_error}），可稍后在向导“设置”中重新安装。')
 
     progress(1.0)
     return {'reboot': winfsp_newly, 'target': str(target)}
