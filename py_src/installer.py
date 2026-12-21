@@ -29,7 +29,7 @@ from ui_theme import Theme
 
 APP_TITLE = '云盘挂载向导 · 安装程序'
 APP_NAME = '云盘挂载向导'
-VERSION = '1.0.2'
+VERSION = '1.0.3'
 DEFAULT_DIR = r'C:\Program Files\mount'
 TASK_MOUNT = 'CloudDriveMount'
 TASK_HEALTH = 'CloudDriveHealth'
