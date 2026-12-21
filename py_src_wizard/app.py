@@ -39,7 +39,7 @@ except Exception:
     HAS_WEBVIEW = False
 
 APP_TITLE = '云盘挂载向导'
-APP_VERSION = '1.0.1'
+APP_VERSION = '1.0.2'
 PROJECT_AUTHOR = '陈嘉明'
 PROJECT_GITHUB = 'https://github.com/cjm2004/WindowsMountTool'
 
@@ -778,8 +778,15 @@ def write_rclone_config(root, settings):
         if settings.get('use_https', False) and url.startswith('http://'):
             item = dict(item)
             item['url'] = 'https://' + url[len('http://'):]
-        user = item.get('user', 'admin')
-        passwd = item.get('pass', '')
+        item_type = str(item.get('type', 'WebDAV'))
+        if item_type != 'WebDAV' and settings.get('alist_pass'):
+            # Alist / OpenList 类方案统一使用 Alist 管理员账号（与 Alist 后台保持一致），
+            # 在 Alist 后台改了账号或密码，只需在“Alist 服务”页更新一次即可。
+            user = str(settings.get('alist_user') or 'admin').strip()
+            passwd = settings.get('alist_pass', '')
+        else:
+            user = item.get('user', 'admin')
+            passwd = item.get('pass', '')
         lines.append(f'[{remote}]')
         lines.append('type = webdav')
         lines.append(f'url = {webdav_url(item, settings)}')
@@ -1036,6 +1043,74 @@ def delete_item(root, item, emit, timeout=45):
         return {'msg': msg, 'warning': warning}
 
 
+def _alist_auth_warning(root, item):
+    """Alist 类方案挂载后快速校验凭据；账号/密码不匹配（401）时返回提示文本。"""
+    rclone = rclone_path(root)
+    if rclone is None:
+        return ''
+    remote = _remote_name(item)
+    conf = root / 'config' / 'rclone.conf'
+    try:
+        result = subprocess.run(
+            [str(rclone), 'lsd', f'{remote}:', '--config', str(conf)],
+            capture_output=True, timeout=8, env=clean_env(), **hidden_kwargs()
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+    if result.returncode == 0:
+        return ''
+    err = result.stderr.decode('utf-8', errors='replace')
+    if '401' in err or 'Unauthorized' in err:
+        return 'Alist 返回 401（账号或密码不匹配），请在「Alist 服务」页更新 Alist 账号/密码后重试'
+    return ''
+
+
+def update_alist_account(root, username, new_password, emit, timeout=45):
+    """更新本程序使用的 Alist 管理员账号/密码，并重新挂载正在运行的 Alist 类网盘。
+
+    Alist 后台把管理员账号改名（如 admin → 其他名字）或改了密码后，rclone 仍用旧凭据
+    会导致挂载成功但访问报 IO 错误（Alist 返回 401）。这里统一更新凭据并重挂。
+    """
+    with acquire_mount_lock(root, timeout):
+        username = str(username or '').strip()
+        if not username:
+            raise ValueError('Alist 账号不能为空')
+        settings = load_settings(root)
+        settings['alist_user'] = username
+        if new_password:
+            settings['alist_pass'] = obscure(root, new_password)
+        for raw in settings.get('items', []):
+            if str(raw.get('type', 'WebDAV')) != 'WebDAV':
+                raw['user'] = username
+        save_settings(root, settings)
+        write_rclone_config(root, settings)
+
+        ok_count = 0
+        failed = []
+        for raw in settings.get('items', []):
+            if str(raw.get('type', 'WebDAV')) == 'WebDAV':
+                continue
+            item = Item.from_dict(raw)
+            mounted = drive_ready(item.drive) or bool(rclone_owner_pids(root, item))
+            if not mounted:
+                continue
+            try:
+                _stop_mount(root, item, emit)
+            except Exception as exc:
+                emit(f'停止 {item.drive}: 失败：{exc}')
+            try:
+                _mount_all_unlocked(root, emit, fail_on_partial=True, only_id=item.id)
+                ok_count += 1
+            except Exception as exc:
+                failed.append(f'{item.drive}: {exc}')
+        if failed:
+            raise RuntimeError('Alist 账号已更新，但部分网盘重新挂载失败：' + '；'.join(failed))
+        msg = f'Alist 账号已更新为 {username}'
+        if ok_count:
+            msg += f'，已重新挂载 {ok_count} 个 Alist 网盘'
+        return {'msg': msg}
+
+
 def wait_for_drive_state(letter, mounted=False, timeout=8.0):
     """等待盘符达到目标状态，避免进程刚结束时立即误判卸载失败。"""
     deadline = time.monotonic() + timeout
@@ -1182,9 +1257,15 @@ def _mount_all_unlocked(root, emit, fail_on_partial=True, only_id=None, respect_
         if ok:
             mounted += 1
             record_pid(root, item.id, proc.pid)
-            results.append({'id': item.id, 'drive': drive, 'pid': proc.pid, 'ok': True})
+            entry = {'id': item.id, 'drive': drive, 'pid': proc.pid, 'ok': True}
             refresh_explorer_drive(drive, added=True)
             emit(f'挂载成功：{drive}: → {item.name}')
+            if item.type != 'WebDAV':
+                warning = _alist_auth_warning(root, item)
+                if warning:
+                    entry['warning'] = warning
+                    emit(f'注意：{drive}: {warning}')
+            results.append(entry)
         else:
             failed += 1
             results.append({'id': item.id, 'drive': drive, 'pid': proc.pid, 'ok': False, 'error': detail})
@@ -2080,8 +2161,12 @@ class Console(BaseWindow):
                 return {'msg': f'已卸载 {item.drive}:'}
         else:
             def work(emit, progress):
-                mount_all(self.root_dir, emit, fail_on_partial=True, only_id=item.id)
-                return {'msg': f'已挂载 {item.drive}:'}
+                r = mount_all(self.root_dir, emit, fail_on_partial=True, only_id=item.id)
+                warns = [x.get('warning') for x in r.get('items', []) if x.get('warning')]
+                msg = f'已挂载 {item.drive}:'
+                if warns:
+                    msg += '；' + warns[0]
+                return {'msg': msg}
         self.run_async(
             work,
             on_done=lambda payload: self._operation_done(payload),
@@ -2099,7 +2184,11 @@ class Console(BaseWindow):
 
         def work(emit, progress):
             r = mount_all(self.root_dir, emit, fail_on_partial=True)
-            return {'msg': f'成功 {r["mounted"]} 个，失败 {r["failed"]} 个'}
+            warns = [x.get('warning') for x in r.get('items', []) if x.get('warning')]
+            msg = f'成功 {r["mounted"]} 个，失败 {r["failed"]} 个'
+            if warns:
+                msg += '；' + warns[0]
+            return {'msg': msg}
 
         self.run_async(
             work,
@@ -2136,8 +2225,66 @@ class Console(BaseWindow):
                    command=self._toggle_alist).pack(side='right', padx=10, pady=8)
         ttk.Button(row, text='打开管理后台', style='Primary.TButton',
                    command=self._open_alist).pack(side='right', padx=6, pady=8)
+        account = str(self.settings.get('alist_user') or 'admin')
+        row2 = ui_theme.glass_frame(self.content, self.theme, elevated=True)
+        row2.pack(fill='x', pady=6)
+        ui_theme.glass_label(row2, self.theme, 'Alist 账号', font=(ui_theme.FONT, 10, 'bold'),
+                              width=14, anchor='w').pack(side='left', padx=16, pady=14)
+        ui_theme.glass_label(row2, self.theme, account, muted=True,
+                              font=(ui_theme.FONT, 10, 'bold')).pack(side='left', padx=6)
+        ttk.Button(row2, text='修改账号/密码', command=self._edit_alist_account).pack(side='right', padx=10, pady=8)
+        ttk.Label(self.content,
+                  text='使用 Alist / OpenList 的网盘方案（如夸克、移动云盘）都用这里的账号连接 Alist。'
+                       '在 Alist 后台改了管理员账号或密码后，请在这里同步更新。',
+                  style='SurfaceMuted.TLabel', wraplength=760, justify='left').pack(anchor='w', pady=(4, 0))
         ttk.Label(self.content, text=f'后台地址：{ALIST_URL}  ·  WebDAV：{ALIST_WEBDAV}',
                   style='SurfaceMuted.TLabel').pack(anchor='w', pady=(14, 0))
+
+    def _edit_alist_account(self):
+        if self.busy:
+            return
+        c = self.theme.c
+        dlg = tk.Toplevel(self)
+        dlg.title('Alist 管理员账号')
+        dlg.configure(bg=c['bg'])
+        dlg.geometry('460x270')
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+        self.theme.apply_glass(dlg)
+        body = ttk.Frame(dlg, style='Surface.TFrame')
+        body.pack(fill='both', expand=True, padx=24, pady=20)
+        ttk.Label(body, text='Alist 管理员账号', style='Surface.TLabel', width=16).grid(row=0, column=0, sticky='w', pady=8)
+        user_var = tk.StringVar(value=str(self.settings.get('alist_user') or 'admin'))
+        ttk.Entry(body, textvariable=user_var, width=30).grid(row=0, column=1, sticky='w')
+        ttk.Label(body, text='新密码（留空不改）', style='Surface.TLabel', width=16).grid(row=1, column=0, sticky='w', pady=8)
+        pwd_var = tk.StringVar()
+        ttk.Entry(body, textvariable=pwd_var, show='*', width=30).grid(row=1, column=1, sticky='w')
+        ttk.Label(body, text='账号和密码要与 Alist 后台一致。保存后会自动重新挂载\n使用 Alist 的网盘方案（夸克、移动云盘等）。',
+                  style='SurfaceMuted.TLabel', justify='left').grid(row=2, column=0, columnspan=2, sticky='w', pady=(12, 0))
+        btns = ttk.Frame(body, style='Surface.TFrame')
+        btns.grid(row=3, column=0, columnspan=2, sticky='e', pady=(20, 0))
+
+        def submit():
+            username = user_var.get().strip()
+            pwd = pwd_var.get().strip()
+            if not username:
+                messagebox.showerror(APP_TITLE, 'Alist 账号不能为空', parent=dlg)
+                return
+            dlg.destroy()
+
+            def work(emit, progress):
+                return update_alist_account(self.root_dir, username, pwd, emit)
+
+            def done(payload):
+                self.settings = load_settings(self.root_dir)
+                self._render_page()
+                messagebox.showinfo(APP_TITLE, payload.get('msg', 'Alist 账号已更新'), parent=self)
+
+            self.run_async(work, on_done=done, on_error=self._show_async_error)
+
+        ttk.Button(btns, text='取消', command=dlg.destroy).pack(side='right')
+        ttk.Button(btns, text='保存', style='Primary.TButton', command=submit).pack(side='right', padx=8)
 
     def _toggle_alist(self):
         if port_open():
