@@ -22,7 +22,7 @@ WindowsMountTool 由安装器和配置向导组成：
 
 ## 下载与运行
 
-请前往 [GitHub Releases](https://github.com/cjm2004/WindowsMountTool/releases) 下载最新版本。目前提供 `v1.0.0` 正式版。
+请前往 [GitHub Releases](https://github.com/cjm2004/WindowsMountTool/releases) 下载最新版本。目前提供 `v1.0.1` 正式版。
 
 ### 推荐方式：使用安装器
 
@@ -76,7 +76,7 @@ winmount/
 - PyInstaller
 - WinFsp（用于真实挂载测试）
 
-源码仓库不包含 Alist、rclone、WinFsp 安装包和已构建的 EXE。需要这些文件时，请从 [v1.0.0 Release](https://github.com/cjm2004/WindowsMountTool/releases/tag/v1.0.0) 获取对应附件，并按照 `.spec` 文件中的路径准备构建环境。
+源码仓库不包含 Alist、rclone、WinFsp 安装包和已构建的 EXE。需要这些文件时，请从 [v1.0.1 Release](https://github.com/cjm2004/WindowsMountTool/releases/tag/v1.0.1) 获取对应附件，并按照 `.spec` 文件中的路径准备构建环境。
 
 构建顺序：先构建配置向导，再把向导复制到安装器 payload，最后构建安装器。
 
