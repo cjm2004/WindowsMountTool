@@ -39,7 +39,7 @@ except Exception:
     HAS_WEBVIEW = False
 
 APP_TITLE = '云盘挂载向导'
-APP_VERSION = '1.0.0'
+APP_VERSION = '1.0.1'
 PROJECT_AUTHOR = '陈嘉明'
 PROJECT_GITHUB = 'https://github.com/cjm2004/WindowsMountTool'
 
@@ -52,6 +52,7 @@ ALIST_WEBDAV = f'{ALIST_URL}/dav'
 MOUNT_LETTERS = list('DEFGHIJKLMNOPQRSTUVWXYZ')
 LOCK_NAME = 'cloud-mount-wizard.lock'
 HEALTH_INTERVAL = 180
+MOUNT_READY_TIMEOUT = 15.0
 ALIST_READY_TIMEOUT = 40
 LOG_TAIL = 400
 
@@ -103,14 +104,42 @@ def prepare_runtime():
                     shutil.copy2(src, dst)
             except OSError:
                 continue
-        for name in ('tools', 'config'):
-            dst = root / name
-            src = source / name
-            if src.is_dir() and not dst.exists():
-                shutil.copytree(src, dst)
+        # tools 每次启动都校验补齐（目录存在但文件缺失/被占用时也能恢复）；
+        # config 只在不存在时初始化，绝不覆盖用户已有配置。
+        tools_src = source / 'tools'
+        if tools_src.is_dir():
+            _sync_tools_dir(tools_src, root / 'tools')
+        config_src = source / 'config'
+        config_dst = root / 'config'
+        if config_src.is_dir() and not config_dst.exists():
+            try:
+                shutil.copytree(config_src, config_dst)
+            except OSError:
+                pass
     for name in ('config', 'data', 'logs'):
         (root / name).mkdir(parents=True, exist_ok=True)
     return root
+
+
+def _sync_tools_dir(src, dst):
+    """把 bundle 中缺失（或大小不一致）的工具文件补齐到 runtime/tools，已存在则跳过。"""
+    try:
+        dst.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    for item in src.rglob('*'):
+        target = dst / item.relative_to(src)
+        try:
+            if item.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if target.exists() and target.stat().st_size == item.stat().st_size:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
+        except OSError:
+            # 目标被占用或权限不足时跳过，其他文件继续补齐
+            continue
 
 
 def hidden_kwargs():
@@ -163,17 +192,12 @@ def drive_probe(letter):
 
 
 def refresh_explorer_drive(letter, added):
-    """Notify Explorer after WinFsp changes a drive letter in this logon session."""
+    """通知资源管理器刷新盘符显示（不要用 subst，避免留下残留映射）。"""
     s = str(letter).strip().rstrip(':').upper()
     if len(s) != 1:
         return
-    drive = f'{s}:'
     try:
         ctypes.windll.shell32.SHChangeNotify(0x00008000, 0x0000, None, None)
-        if added:
-            subprocess.run(['cmd.exe', '/c', 'subst', drive, drive], capture_output=True, **hidden_kwargs())
-        else:
-            subprocess.run(['cmd.exe', '/c', 'subst', '/d', drive], capture_output=True, **hidden_kwargs())
     except OSError:
         pass
 
@@ -183,7 +207,7 @@ def clear_legacy_network_locations():
     try:
         result = subprocess.run(
             ['reg.exe', 'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Map Network Drive MRU'],
-            capture_output=True, text=True, **hidden_kwargs()
+            capture_output=True, **hidden_kwargs()
         )
         if result.returncode == 0:
             subprocess.run(
@@ -290,6 +314,151 @@ def managed_mount(root, item):
     return pids_path
 
 
+def _drive_letter(value):
+    s = str(value).strip().rstrip(':').upper()
+    return s if len(s) == 1 and s.isalpha() else ''
+
+
+def _remote_name(item):
+    return 'cloud_' + re.sub(r'[^a-zA-Z0-9]', '', str(getattr(item, 'id', '')))
+
+
+def load_pid_map(root):
+    try:
+        data = json.loads(managed_mount(root, None).read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_pid_map(root, data):
+    pids_path = managed_mount(root, None)
+    pids_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        tmp = pids_path.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+        os.replace(tmp, pids_path)
+    except OSError:
+        pass
+
+
+def record_pid(root, item_id, pid):
+    data = load_pid_map(root)
+    data[str(item_id)] = int(pid)
+    save_pid_map(root, data)
+
+
+def forget_pid(root, item_id):
+    data = load_pid_map(root)
+    if data.pop(str(item_id), None) is not None:
+        save_pid_map(root, data)
+
+
+def list_rclone_processes():
+    """列出 rclone.exe 进程 [(pid, command_line)]。枚举失败返回 None。"""
+    if os.name != 'nt':
+        return []
+    script = (
+        '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;'
+        "Get-CimInstance Win32_Process -Filter \"Name='rclone.exe'\" | "
+        'ForEach-Object { "$($_.ProcessId)`t$($_.CommandLine)" }'
+    )
+    try:
+        completed = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+            capture_output=True, timeout=20, **hidden_kwargs()
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    text = decode_command_output(completed.stdout, ['powershell.exe'])
+    result = []
+    for line in text.splitlines():
+        parts = line.split('\t', 1)
+        if len(parts) == 2 and parts[0].strip().isdigit():
+            result.append((int(parts[0].strip()), parts[1].strip()))
+    return result
+
+
+def rclone_owner_pids(root, item, process_list=None):
+    """找出正在提供该方案挂载的 rclone 进程（按记录 PID + 命令行匹配）。
+
+    仅靠 PID 记录不可靠：挂载成功与否曾被旧盘符误判、记录可能指向已退出进程，
+    所以还要按命令行里的远端名 / 盘符识别真正的宿主进程。
+    """
+    pids = set()
+    drive = _drive_letter(getattr(item, 'drive', ''))
+    remote = _remote_name(item).lower()
+    tracked = load_pid_map(root).get(str(getattr(item, 'id', '')))
+    try:
+        tracked = int(tracked) if tracked else None
+    except (TypeError, ValueError):
+        tracked = None
+
+    procs = list_rclone_processes() if process_list is None else process_list
+    if procs is None:
+        # 无法枚举进程时退回 PID 记录
+        if tracked and process_alive(tracked):
+            pids.add(tracked)
+        return pids
+
+    proc_map = {pid: cmd for pid, cmd in procs}
+    if tracked and tracked in proc_map:
+        pids.add(tracked)
+    for pid, cmd in procs:
+        if not cmd:
+            continue
+        low = cmd.lower()
+        if ' mount ' not in low:
+            continue
+        if drive and re.search(rf'\bmount\s+\S+\s+{drive}:', low):
+            pids.add(pid)
+        elif remote and remote in low:
+            # 同一方案的旧盘符实例（例如编辑时换了盘符但旧进程还没退出）也算占用
+            pids.add(pid)
+    return pids
+
+
+def _query_dos_device(letter):
+    s = _drive_letter(letter)
+    if not s:
+        return ''
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.QueryDosDeviceW(f'{s}:', buf, 1024)
+        return buf.value if n else ''
+    except Exception:
+        return ''
+
+
+def cleanup_drive_letter(letter):
+    """清理已没有 rclone 宿主进程的残留盘符（WinFsp 卷映射或历史 subst/net use）。"""
+    s = _drive_letter(letter)
+    if not s:
+        return True
+    if not drive_ready(s):
+        return True
+    subprocess.run(['net.exe', 'use', f'{s}:', '/delete', '/y'], capture_output=True, **hidden_kwargs())
+    if wait_for_drive_state(s, mounted=False, timeout=1.5):
+        return True
+    target = _query_dos_device(s)
+    if target.lower().startswith('\\device\\volume{'):
+        # WinFsp 残留的 DOS 设备定义：仅当目标是卷设备时才删除，不影响磁盘分区
+        DDD_REMOVE_DEFINITION = 0x00000002
+        DDD_EXACT_MATCH_ON_REMOVE = 0x00000004
+        try:
+            ctypes.windll.kernel32.DefineDosDeviceW(
+                DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, f'{s}:', target
+            )
+        except Exception:
+            pass
+    elif target.startswith('\\??\\'):
+        # 历史 subst 映射残留
+        subprocess.run(['subst.exe', f'{s}:', '/d'], capture_output=True, **hidden_kwargs())
+    return wait_for_drive_state(s, mounted=False, timeout=4.0)
+
+
 def port_open(port=ALIST_PORT):
     import socket
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -388,57 +557,182 @@ def is_admin():
         return False
 
 
-def task_actions(wizard_exe):
-    return [
-        ['schtasks.exe', '/Create', '/RU', 'SYSTEM', '/RL', 'HIGHEST', '/F',
-         '/TN', TASK_MOUNT, '/SC', 'ONLOGON', '/TR', f'"{wizard_exe}" --startup'],
-        ['schtasks.exe', '/Create', '/RU', 'SYSTEM', '/RL', 'HIGHEST', '/F',
-         '/TN', TASK_HEALTH, '/SC', 'MINUTE', '/MO', '3', '/TR', f'"{wizard_exe}" --health'],
-    ]
+def task_user():
+    """当前登录用户（DOMAIN\\user）。UAC 提权后仍是同一用户。"""
+    user = os.environ.get('USERNAME') or ''
+    domain = os.environ.get('USERDOMAIN') or ''
+    if user and domain:
+        return f'{domain}\\{user}'
+    return user or current_task_user()
 
 
 def current_task_user():
     try:
-        result = subprocess.run(['whoami.exe', '/user'], capture_output=True, text=True, **hidden_kwargs())
-        for line in result.stdout.splitlines():
-            if 'User Name' in line:
-                return line.split('User Name')[-1].strip()
+        result = subprocess.run(
+            ['whoami.exe', '/user', '/fo', 'csv', '/nh'], capture_output=True, **hidden_kwargs()
+        )
+        text = decode_command_output(result.stdout, ['whoami.exe'])
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith('"') and ',' in line:
+                return line.split(',', 1)[0].strip('"')
     except OSError:
         pass
     return ''
 
 
+def task_xml(name, command, arguments, description, logon=False, interval_minutes=3):
+    """生成计划任务 XML：以当前用户交互会话运行，并允许电池供电时启动。
+
+    旧版用 schtasks 命令行 /RU SYSTEM 创建：一是默认“仅交流电源时启动”，
+    笔记本开机未插电时自动挂载任务根本不会运行；二是 SYSTEM 启动的 rclone
+    普通权限程序无法结束，导致卸载盘符失败。
+    """
+    user = task_user()
+    if not user:
+        raise RuntimeError('无法确定当前登录用户，不能创建自动挂载任务')
+    command = str(command).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    arguments = str(arguments).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    if logon:
+        trigger = f'''    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+      <Delay>PT10S</Delay>
+    </LogonTrigger>'''
+    else:
+        trigger = f'''    <TimeTrigger>
+      <StartBoundary>{time.strftime("%Y-%m-%d")}T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <Repetition>
+        <Interval>PT{int(interval_minutes)}M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </TimeTrigger>'''
+    return f'''<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>{description}</Description>
+    <URI>\\{name}</URI>
+  </RegistrationInfo>
+  <Triggers>
+{trigger}
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>"{command}"</Command>
+      <Arguments>{arguments}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+'''
+
+
+def task_definitions():
+    """返回 (任务名, Command, Arguments, 描述, 是否登录触发, 间隔分钟)。"""
+    if frozen():
+        exe = str(Path(sys.executable).resolve())
+        return [
+            (TASK_MOUNT, exe, '--startup', 'WindowsMountTool 登录自动挂载', True, 0),
+            (TASK_HEALTH, exe, '--health', 'WindowsMountTool 定时健康检查', False, 3),
+        ]
+    exe = str(Path(sys.executable).resolve())
+    script = f'"{Path(__file__).resolve()}"'
+    return [
+        (TASK_MOUNT, exe, f'{script} --startup', 'WindowsMountTool 登录自动挂载', True, 0),
+        (TASK_HEALTH, exe, f'{script} --health', 'WindowsMountTool 定时健康检查', False, 3),
+    ]
+
+
 def install_scheduled_tasks(root):
-    """安装登录自启 + 每 3 分钟健康检查的计划任务。需 admin。"""
+    """注册/更新“登录自动挂载”和“每 3 分钟健康检查”计划任务（当前用户、交互会话）。需 admin。"""
     if not is_admin():
         raise RuntimeError('管理员权限未生效')
-    wizard_exe = sys.executable if frozen() else (Path(__file__).resolve().parent / 'app.pyw')
-    wizard_exe_str = str(wizard_exe)
-    for command in task_actions(wizard_exe_str):
-        result = subprocess.run(command, capture_output=True, **hidden_kwargs())
-        if result.returncode != 0:
-            raise RuntimeError(f'计划任务创建失败: {result.stderr.decode("utf-8", errors="replace")}')
+    temp_dir = Path(root) / 'logs'
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    errors = []
+    for name, command, arguments, description, logon, interval in task_definitions():
+        xml_path = temp_dir / f'{name}.xml'
+        try:
+            xml_path.write_bytes(task_xml(name, command, arguments, description, logon, interval).encode('utf-16'))
+            result = subprocess.run(
+                ['schtasks.exe', '/Create', '/TN', name, '/XML', str(xml_path), '/F'],
+                capture_output=True, timeout=60, **hidden_kwargs()
+            )
+            if result.returncode != 0:
+                detail = decode_command_output(result.stdout + result.stderr, ['schtasks.exe'])
+                errors.append(f'{name}: {detail or "schtasks 返回 " + str(result.returncode)}')
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(f'{name}: {exc}')
+        finally:
+            try:
+                xml_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    if errors:
+        raise RuntimeError('计划任务创建失败：' + '；'.join(errors))
 
 
 def request_task_install(root):
-    """通过 UAC 提权来调用 install_scheduled_tasks。"""
-    wizard_exe = sys.executable if frozen() else (Path(__file__).resolve().parent / 'app.pyw')
-    if getattr(sys, 'frozen', False):
-        result = subprocess.run(
-            [str(wizard_exe), '--install-tasks', '--result', str(root / 'logs' / 'task_install.json')],
-            capture_output=True, **hidden_kwargs()
-        )
-    else:
+    """安装自动维护任务；非管理员时通过 UAC 提权后由子进程执行并等待结果。"""
+    if not frozen():
         install_scheduled_tasks(root)
         return
-    result_path = root / 'logs' / 'task_install.json'
+    if is_admin():
+        install_scheduled_tasks(root)
+        return
+    result_path = Path(root) / 'logs' / 'task_install.json'
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        result_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    exe = str(Path(sys.executable).resolve())
+    params = f'--install-tasks --result "{result_path}"'
+    try:
+        code = ctypes.windll.shell32.ShellExecuteW(None, 'runas', exe, params, None, 0)
+    except Exception as exc:
+        raise RuntimeError(f'无法弹出管理员权限窗口：{exc}')
+    if code <= 32:
+        raise RuntimeError('无法弹出管理员权限窗口（UAC），请右键以管理员身份运行本程序后重试')
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline and not result_path.exists():
+        time.sleep(0.3)
     if not result_path.exists():
-        raise RuntimeError('无法请求管理员权限：计划任务安装结果未生成。')
+        raise RuntimeError('未收到管理员进程的安装结果（可能取消了 UAC 授权）')
     try:
         data = json.loads(result_path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as exc:
         raise RuntimeError(f'读取任务结果失败: {exc}')
-    result_path.unlink(missing_ok=True)
+    try:
+        result_path.unlink(missing_ok=True)
+    except OSError:
+        pass
     if not data.get('ok'):
         raise RuntimeError(data.get('error') or '管理员进程未返回具体错误')
 
@@ -593,40 +887,153 @@ def append_engine_log(root, text):
         pass
 
 
-def _stop_mount(root, item, emit):
-    pids_path = managed_mount(root, item)
-    pid = None
-    if pids_path.exists():
-        try:
-            data = json.loads(pids_path.read_text(encoding='utf-8'))
-            pid = data.get(item.id)
-        except (OSError, ValueError):
-            pid = None
-    if pid and process_alive(pid):
+def _stop_rclone_pids(pids, emit):
+    """结束指定 rclone 进程并等待退出。返回仍未退出的进程列表。"""
+    pids = sorted({int(p) for p in pids})
+    for pid in pids:
         emit(f'正在停止 rclone 进程 PID={pid}…')
-        if not stop_process(pid) or not wait_for_process_exit(pid):
-            raise RuntimeError(f'rclone 进程 PID={pid} 未能停止')
-    if drive_ready(item.drive):
-        emit(f'正在释放盘符 {item.drive}:…')
-        # rclone/WinFsp 盘符不是传统 net use 映射，net.exe 仅作为兼容性清理，
-        # 最终结果以盘符是否消失为准。
-        subprocess.run(['net.exe', 'use', f'{item.drive}:', '/delete', '/y'],
-                       capture_output=True, **hidden_kwargs())
-        refresh_explorer_drive(item.drive, added=False)
-    if not wait_for_drive_state(item.drive, mounted=False):
-        raise RuntimeError(f'盘符 {item.drive}: 仍处于挂载状态')
-    emit(f'已卸载 {item.drive}:')
-    try:
-        if pids_path.exists():
-            data = json.loads(pids_path.read_text(encoding='utf-8'))
-            data.pop(item.id, None)
-            pids_path.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-    except (OSError, ValueError) as exc:
-        emit(f'清理进程记录失败：{exc}')
+        stop_process(pid)
+    deadline = time.monotonic() + 10
+    left = []
+    for pid in pids:
+        if process_alive(pid):
+            wait_for_process_exit(pid, timeout=max(0.5, deadline - time.monotonic()))
+    for pid in pids:
+        if process_alive(pid):
+            left.append(pid)
+    return left
 
 
-def stop_mount(root, item, emit):
-    _stop_mount(root, item, emit)
+def _stop_mount(root, item, emit):
+    """强制卸载一个方案：结束所有对应的 rclone 进程，再确认盘符释放。"""
+    drive = _drive_letter(item.drive)
+    pids = rclone_owner_pids(root, item)
+    if pids:
+        left = _stop_rclone_pids(pids, emit)
+        if left:
+            raise RuntimeError(
+                f'rclone 进程 PID={", ".join(str(p) for p in left)} 未能停止'
+                '（可能由管理员或系统计划任务启动，请以管理员身份运行本程序后重试）'
+            )
+    if drive and drive_ready(drive):
+        if not wait_for_drive_state(drive, mounted=False, timeout=4.0):
+            emit(f'正在清理盘符 {drive}: 的残留挂载…')
+            cleanup_drive_letter(drive)
+    if drive and drive_ready(drive):
+        raise RuntimeError(
+            f'盘符 {drive}: 仍被占用，无法卸载。请关闭正在访问该盘符的资源管理器窗口或程序后重试'
+        )
+    forget_pid(root, item.id)
+    if drive:
+        refresh_explorer_drive(drive, added=False)
+    emit(f'已卸载 {drive}:')
+
+
+def stop_mount(root, item, emit, timeout=45):
+    with acquire_mount_lock(root, timeout):
+        _stop_mount(root, item, emit)
+
+
+def set_item_active(root, item_id, active):
+    """记录用户对单个方案的意图：True=希望挂载，False=手动卸载（健康检查不再自动重挂）。"""
+    settings = load_settings(root)
+    changed = False
+    for raw in settings.get('items', []):
+        if raw.get('id') == item_id and bool(raw.get('active', True)) != bool(active):
+            raw['active'] = bool(active)
+            changed = True
+    if changed:
+        save_settings(root, settings)
+    return settings
+
+
+def unmount_item(root, item, emit, timeout=45):
+    """用户点击“卸载”：先记录为手动卸载，再强制卸载，避免健康检查把它重新挂回来。"""
+    with acquire_mount_lock(root, timeout):
+        set_item_active(root, item.id, False)
+        _stop_mount(root, item, emit)
+
+
+def unmount_all(root, emit, timeout=45):
+    """用户点击“全部卸载”。"""
+    with acquire_mount_lock(root, timeout):
+        settings = load_settings(root)
+        changed = False
+        for raw in settings.get('items', []):
+            if raw.get('active', True) is not False:
+                raw['active'] = False
+                changed = True
+        if changed:
+            save_settings(root, settings)
+        errors = []
+        for raw in settings.get('items', []):
+            item = Item.from_dict(raw)
+            if drive_ready(item.drive) or rclone_owner_pids(root, item):
+                try:
+                    _stop_mount(root, item, emit)
+                except Exception as exc:
+                    errors.append(f'{item.drive}: {exc}')
+        if errors:
+            raise RuntimeError('部分盘符未能卸载：' + '; '.join(errors))
+        emit('已取消全部挂载')
+        return {'msg': '已取消全部挂载'}
+
+
+def apply_item_edit(root, old_item, new_item, emit, timeout=45):
+    """保存编辑后的方案；若旧方案正在挂载，则停止旧实例并按新配置自动重新挂载。"""
+    with acquire_mount_lock(root, timeout):
+        settings = load_settings(root)
+        replaced = False
+        active = True
+        for idx, raw in enumerate(settings.get('items', [])):
+            if raw.get('id') == old_item.id:
+                active = bool(raw.get('active', True))
+                merged = new_item.to_dict()
+                merged['active'] = active
+                settings['items'][idx] = merged
+                replaced = True
+                break
+        if not replaced:
+            return {'msg': '方案不存在，可能已被删除'}
+        save_settings(root, settings)
+        write_rclone_config(root, settings)
+
+        mounted_now = drive_ready(old_item.drive) or bool(rclone_owner_pids(root, old_item))
+        if not mounted_now:
+            return {'msg': f'已保存方案：{new_item.name}'}
+
+        emit(f'检测到 {old_item.drive}: 正在挂载，正在按新配置重新挂载…')
+        try:
+            _stop_mount(root, old_item, emit)
+        except Exception as exc:
+            emit(f'旧挂载停止失败：{exc}')
+        try:
+            _mount_all_unlocked(root, emit, fail_on_partial=True, only_id=new_item.id)
+        except Exception as exc:
+            raise RuntimeError(f'方案已保存，但按新配置重新挂载失败：{exc}')
+        set_item_active(root, new_item.id, True)
+        return {'msg': f'已保存并重新挂载 {new_item.drive}: → {new_item.name}'}
+
+
+def delete_item(root, item, emit, timeout=45):
+    """删除方案：先尽力卸载盘符，再从配置中移除（卸载失败也不阻塞删除）。"""
+    with acquire_mount_lock(root, timeout):
+        warning = ''
+        if drive_ready(item.drive) or rclone_owner_pids(root, item):
+            try:
+                _stop_mount(root, item, emit)
+            except Exception as exc:
+                warning = str(exc)
+                emit(f'卸载失败：{exc}')
+        settings = load_settings(root)
+        settings['items'] = [i for i in settings.get('items', []) if i.get('id') != item.id]
+        save_settings(root, settings)
+        write_rclone_config(root, settings)
+        forget_pid(root, item.id)
+        msg = f'已删除方案：{item.name}'
+        if warning:
+            msg += f'（注意：{item.drive}: 未卸载：{warning}）'
+        return {'msg': msg, 'warning': warning}
 
 
 def wait_for_drive_state(letter, mounted=False, timeout=8.0):
@@ -639,26 +1046,23 @@ def wait_for_drive_state(letter, mounted=False, timeout=8.0):
     return drive_ready(letter) is mounted
 
 
-def remote_probe(root, item):
-    """探活: 确认 Alist/webdav 可访问 + 路径存在。"""
+def remote_probe(root, item, settings=None):
+    """探活: 确认 WebDAV 可访问。使用独立临时配置，绝不改写正在使用的 rclone.conf。"""
     rclone = rclone_path(root)
     if rclone is None:
         return False, 'rclone 不存在'
     env = clean_env()
-    remote = f'cloud_{re.sub(r"[^a-zA-Z0-9]", "", item.id)}'
+    remote = _remote_name(item)
     config_dir = root / 'config'
     config_dir.mkdir(parents=True, exist_ok=True)
-    conf_path = config_dir / 'rclone.conf'
-    conf_backup = None
-    if conf_path.exists():
-        conf_backup = conf_path.read_bytes()
+    probe_conf = config_dir / f'.probe_{os.getpid()}_{uuid.uuid4().hex[:8]}.conf'
     try:
         item_pass = getattr(item, 'passwd', '')
-        lines = [f'[{remote}]', 'type = webdav', f'url = {webdav_url(item)}',
+        lines = [f'[{remote}]', 'type = webdav', f'url = {webdav_url(item, settings)}',
                  'vendor = other', f'user = {item.user}', f'pass = {item_pass}']
-        conf_path.write_bytes(('\n'.join(lines) + '\n').encode('utf-8'))
+        probe_conf.write_bytes(('\n'.join(lines) + '\n').encode('utf-8'))
         result = subprocess.run(
-            [str(rclone), 'lsd', f'{remote}:', '--config', str(conf_path)],
+            [str(rclone), 'lsd', f'{remote}:', '--config', str(probe_conf)],
             capture_output=True, timeout=30, env=env, **hidden_kwargs()
         )
         if result.returncode == 0:
@@ -670,17 +1074,44 @@ def remote_probe(root, item):
     except OSError as exc:
         return False, str(exc)
     finally:
-        if conf_backup is not None:
-            conf_path.write_bytes(conf_backup)
-        elif conf_path.exists():
-            conf_path.unlink()
+        try:
+            probe_conf.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
-def _mount_all_unlocked(root, emit, fail_on_partial=True, only_id=None):
+def _tail_log(log_file, lines=3):
+    try:
+        text = Path(log_file).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return ''
+    parts = [line.strip() for line in text.splitlines() if line.strip()]
+    return ' | '.join(parts[-lines:])[:400]
+
+
+def _wait_mount_ready(proc, drive, log_file, timeout=MOUNT_READY_TIMEOUT):
+    """等待 rclone 挂载就绪；盘符出现后需保持一小段时间且进程存活才算成功。"""
+    deadline = time.monotonic() + timeout
+    appeared_at = None
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False, _tail_log(log_file) or f'rclone 已退出（代码 {proc.returncode}）'
+        if drive_ready(drive):
+            if appeared_at is None:
+                appeared_at = time.monotonic()
+            elif time.monotonic() - appeared_at >= 0.3:
+                return True, ''
+        time.sleep(0.2)
+    return False, _tail_log(log_file) or '挂载超时，请查看 logs 目录下的 rclone 日志'
+
+
+def _mount_all_unlocked(root, emit, fail_on_partial=True, only_id=None, respect_active=False):
     settings = load_settings(root)
     items = []
     for raw in settings.get('items', []):
         if not raw.get('enabled', True):
+            continue
+        if respect_active and not raw.get('active', True):
             continue
         items.append(validate_mount_item(Item.from_dict(raw)))
     if only_id:
@@ -700,99 +1131,152 @@ def _mount_all_unlocked(root, emit, fail_on_partial=True, only_id=None):
             if port_open(ALIST_PORT):
                 break
             time.sleep(1)
+    rclone = rclone_path(root)
+    if rclone is None:
+        raise FileNotFoundError('rclone 不存在')
     mounted, failed = 0, 0
     results = []
     for item in items:
-        if not drive_ready(item.drive):
-            try:
-                remote_probe(root, item)
-            except Exception:
-                pass
-        rclone = rclone_path(root)
-        if rclone is None:
-            raise FileNotFoundError('rclone 不存在')
-        remote = f'cloud_{re.sub(r"[^a-zA-Z0-9]", "", item.id)}'
-        log_file = root / 'logs' / f'rclone_{item.drive}.log'
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        log_handle = log_file.open('wb')
-        try:
-            proc = subprocess.Popen(
-                [str(rclone), 'mount', f'{remote}:', f'{item.drive}:',
-                 '--config', str(root / 'config' / 'rclone.conf'),
-                 '--volname', item.name,
-                 '--vfs-cache-mode', 'full', '--log-file', str(log_file), '--log-level', 'INFO'],
-                env=clean_env(), stdout=log_handle, stderr=subprocess.STDOUT, **hidden_kwargs()
-            )
-            time.sleep(0.5)
-            if drive_ready(item.drive):
+        drive = item.drive
+        # 1) 已存在盘符：有对应 rclone 进程则视为已挂载并纠正 PID 记录；
+        #    没有宿主进程说明是残留挂载（访问会报 IO 错误），清理后重新挂载。
+        if drive_ready(drive):
+            owners = rclone_owner_pids(root, item)
+            if owners:
+                pid = sorted(owners)[0]
+                record_pid(root, item.id, pid)
                 mounted += 1
-                results.append({'id': item.id, 'drive': item.drive, 'pid': proc.pid, 'ok': True})
-                refresh_explorer_drive(item.drive, added=True)
-                pids_path = root / 'logs' / 'rclone_pids.json'
-                data = {}
-                if pids_path.exists():
-                    try:
-                        data = json.loads(pids_path.read_text(encoding='utf-8'))
-                    except (OSError, ValueError):
-                        data = {}
-                data[item.id] = proc.pid
-                pids_path.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-                emit(f'挂载成功：{item.drive}: → {item.name}')
-            else:
+                results.append({'id': item.id, 'drive': drive, 'pid': pid, 'ok': True, 'already': True})
+                emit(f'{drive}: 已经挂载，跳过')
+                continue
+            emit(f'发现盘符 {drive}: 的残留挂载，正在清理…')
+            cleanup_drive_letter(drive)
+            if drive_ready(drive):
                 failed += 1
-                results.append({'id': item.id, 'drive': item.drive, 'pid': proc.pid, 'ok': False})
-                stop_process(proc.pid)
-                emit(f'挂载失败：{item.drive}: → {item.name}')
+                msg = f'盘符 {drive}: 已被其他程序占用'
+                results.append({'id': item.id, 'drive': drive, 'ok': False, 'error': msg})
+                emit(f'挂载失败：{drive}: → {msg}')
+                continue
+
+        # 2) 启动新的 rclone 挂载进程，按进程状态 + 盘符出现判断结果
+        remote = _remote_name(item)
+        log_file = root / 'logs' / f'rclone_{drive}.log'
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file = root / 'logs' / f'rclone_{drive}.out'
+        try:
+            with out_file.open('ab') as out_handle:
+                out_handle.write(f'\n--- mount {time.strftime("%Y-%m-%d %H:%M:%S")} ---\n'.encode('utf-8'))
+                proc = subprocess.Popen(
+                    [str(rclone), 'mount', f'{remote}:', f'{drive}:',
+                     '--config', str(root / 'config' / 'rclone.conf'),
+                     '--volname', item.name,
+                     '--vfs-cache-mode', 'full', '--log-file', str(log_file), '--log-level', 'INFO'],
+                    env=clean_env(), stdout=out_handle, stderr=subprocess.STDOUT, **hidden_kwargs()
+                )
         except OSError as exc:
             failed += 1
-            results.append({'id': item.id, 'drive': item.drive, 'ok': False, 'error': str(exc)})
-            emit(f'挂载失败：{item.drive}: → {exc}')
-        finally:
-            log_handle.close()
+            results.append({'id': item.id, 'drive': drive, 'ok': False, 'error': str(exc)})
+            emit(f'挂载失败：{drive}: → {exc}')
+            continue
+        ok, detail = _wait_mount_ready(proc, drive, log_file)
+        if ok:
+            mounted += 1
+            record_pid(root, item.id, proc.pid)
+            results.append({'id': item.id, 'drive': drive, 'pid': proc.pid, 'ok': True})
+            refresh_explorer_drive(drive, added=True)
+            emit(f'挂载成功：{drive}: → {item.name}')
+        else:
+            failed += 1
+            results.append({'id': item.id, 'drive': drive, 'pid': proc.pid, 'ok': False, 'error': detail})
+            stop_process(proc.pid)
+            wait_for_process_exit(proc.pid, timeout=5)
+            cleanup_drive_letter(drive)
+            forget_pid(root, item.id)
+            emit(f'挂载失败：{drive}: → {item.name}（{detail[-160:]}）' if detail else f'挂载失败：{drive}: → {item.name}')
     if failed and fail_on_partial:
         if mounted == 0:
             raise RuntimeError('没有方案挂载成功：' + '; '.join(r.get('error', '') for r in results if not r.get('ok')))
     return {'mounted': mounted, 'failed': failed, 'items': results}
 
 
-def mount_all(root, emit, fail_on_partial=True, only_id=None):
-    with acquire_mount_lock(root):
-        return _mount_all_unlocked(root, emit, fail_on_partial, only_id)
+def mount_all(root, emit, fail_on_partial=True, only_id=None, timeout=45):
+    """用户触发的挂载入口：挂载成功（或已在挂载）的方案会被记为自动挂载。"""
+    with acquire_mount_lock(root, timeout):
+        result = _mount_all_unlocked(root, emit, fail_on_partial, only_id)
+        ok_ids = {r['id'] for r in result.get('items', []) if r.get('ok')}
+        if ok_ids:
+            settings = load_settings(root)
+            changed = False
+            for raw in settings.get('items', []):
+                if raw.get('id') in ok_ids and raw.get('active', True) is not True:
+                    raw['active'] = True
+                    changed = True
+            if changed:
+                save_settings(root, settings)
+        return result
+
+
+def mount_active(root, emit, timeout=45):
+    """只挂载用户希望保持挂载（enabled 且 active）的方案，不改变 active 状态。"""
+    with acquire_mount_lock(root, timeout):
+        return _mount_all_unlocked(root, emit, fail_on_partial=False, respect_active=True)
 
 
 def health_check(root):
-    """健康检查：发现挂载丢失则自动重挂。"""
+    """健康检查：只修复用户希望挂载（active）且已启用的方案。
+
+    - 盘符存在且有 rclone 宿主进程：正常（顺带纠正 PID 记录）
+    - 盘符存在但没有宿主进程：残留挂载（访问会报 IO 错误），清理后重新挂载
+    - 盘符不存在：重新挂载
+    用户手动“卸载”的方案 active=False，不会被健康检查重新挂回来。
+    """
     settings = load_settings(root)
     items = settings.get('items', [])
     if not items:
         return
-    for item in items:
-        if not item.get('enabled', True):
+    for raw in items:
+        if not raw.get('enabled', True) or not raw.get('active', True):
             continue
-        if not drive_ready(item.drive):
-            pids_path = root / 'logs' / 'rclone_pids.json'
-            tracked = False
-            if pids_path.exists():
-                try:
-                    data = json.loads(pids_path.read_text(encoding='utf-8'))
-                    pid = data.get(item.id)
-                    tracked = bool(pid and process_alive(pid))
-                except (OSError, ValueError):
-                    pass
-            if tracked:
-                try:
-                    stop_process(int(pid))
-                except Exception:
-                    pass
-            try:
-                mount_all(root, lambda t: None, fail_on_partial=False, only_id=item.id)
-            except Exception as exc:
-                append_engine_log(root, f'健康检查修复失败: {exc}')
+        item = Item.from_dict(raw)
+        try:
+            with acquire_mount_lock(root, timeout=20):
+                owners = rclone_owner_pids(root, item)
+                if drive_ready(item.drive) and owners:
+                    pid = sorted(owners)[0]
+                    if load_pid_map(root).get(str(item.id)) != pid:
+                        record_pid(root, item.id, pid)
+                    continue
+                if drive_ready(item.drive) and not owners:
+                    append_engine_log(root, f'健康检查：{item.drive}: 残留挂载（无宿主进程），正在清理并重挂')
+                    cleanup_drive_letter(item.drive)
+                    if drive_ready(item.drive):
+                        append_engine_log(root, f'健康检查：{item.drive}: 无法清理，跳过')
+                        continue
+                append_engine_log(root, f'健康检查：{item.drive}: 未挂载，尝试自动挂载')
+                result = _mount_all_unlocked(root, lambda t: None, fail_on_partial=False, only_id=item.id)
+                if result.get('mounted'):
+                    append_engine_log(root, f'健康检查：{item.drive}: 自动挂载成功')
+                else:
+                    append_engine_log(root, f'健康检查：{item.drive}: 自动挂载失败')
+        except Exception as exc:
+            append_engine_log(root, f'健康检查修复失败: {exc}')
 
 
 def startup(root):
+    """登录自动挂载：只挂载 active 方案；失败时退避重试，后续由健康检查继续修复。"""
     clear_legacy_network_locations()
-    mount_all(root, lambda t: None, fail_on_partial=True)
+    emit = lambda text: append_engine_log(root, text)
+    emit('登录自动挂载开始')
+    for attempt in range(1, 4):
+        try:
+            result = mount_active(root, emit)
+            emit(f'登录自动挂载完成：成功 {result.get("mounted", 0)} 个，失败 {result.get("failed", 0)} 个')
+            if not result.get('failed'):
+                return result
+        except Exception as exc:
+            emit(f'登录自动挂载第 {attempt} 次失败：{exc}')
+        time.sleep(3 * attempt)
+    return None
 
 
 def write_task_result(result_path, ok, message):
@@ -855,7 +1339,7 @@ def request_winfsp_install():
 
 class Item:
     """挂载方案"""
-    def __init__(self, id=None, name='', type='WebDAV', url='', user='admin', passwd='', drive='Y', path='', enabled=True):
+    def __init__(self, id=None, name='', type='WebDAV', url='', user='admin', passwd='', drive='Y', path='', enabled=True, active=True):
         self.id = id or str(uuid.uuid4())
         self.name = name
         self.type = type
@@ -865,6 +1349,7 @@ class Item:
         self.drive = drive
         self.path = path
         self.enabled = enabled
+        self.active = active  # 用户意图：True=保持挂载（开机/健康检查会自动挂载），False=手动卸载
 
     def to_dict(self):
         return {
@@ -877,6 +1362,7 @@ class Item:
             'drive': self.drive,
             'path': self.path,
             'enabled': self.enabled,
+            'active': self.active,
         }
 
     @classmethod
@@ -891,6 +1377,7 @@ class Item:
             drive=d.get('drive', 'Y'),
             path=d.get('path', ''),
             enabled=d.get('enabled', True),
+            active=d.get('active', True),
         )
 
 
@@ -1258,17 +1745,43 @@ class SetupWizard(BaseWindow):
         dlg = MountDialog(self, existing, self.theme)
         self.wait_window(dlg)
         if dlg.result:
-            items = [i for i in self.settings.get('items', []) if i.get('id') != dlg.result.id] + [dlg.result.to_dict()]
-            self.settings['items'] = items
-            save_settings(self.root_dir, self.settings)
-            self._render_step()
+            old_item, new_item = existing, dlg.result
+
+            def work(emit, progress):
+                return apply_item_edit(self.root_dir, old_item, new_item, emit)
+
+            def done(payload):
+                self.settings = load_settings(self.root_dir)
+                self._render_step()
+                messagebox.showinfo(APP_TITLE, payload.get('msg', '已保存'))
+
+            def failed(error):
+                self.settings = load_settings(self.root_dir)
+                self._render_step()
+                messagebox.showerror(APP_TITLE, str(error))
+
+            self.run_async(work, on_done=done, on_error=failed)
 
     def _delete_mount(self, item_id):
-        if messagebox.askyesno(APP_TITLE, '确认删除该挂载方案？'):
-            items = [i for i in self.settings.get('items', []) if i.get('id') != item_id]
-            self.settings['items'] = items
-            save_settings(self.root_dir, self.settings)
+        if not messagebox.askyesno(APP_TITLE, '确认删除该挂载方案？'):
+            return
+        item = next((Item.from_dict(i) for i in self.settings.get('items', []) if i.get('id') == item_id), None)
+        if item is None:
+            return
+
+        def work(emit, progress):
+            return delete_item(self.root_dir, item, emit)
+
+        def done(payload):
+            self.settings = load_settings(self.root_dir)
             self._render_step()
+
+        def failed(error):
+            self.settings = load_settings(self.root_dir)
+            self._render_step()
+            messagebox.showerror(APP_TITLE, str(error))
+
+        self.run_async(work, on_done=done, on_error=failed)
 
     # ---- 步骤 3：确认配置 ----
     def _step_3(self):
@@ -1507,14 +2020,23 @@ class Console(BaseWindow):
         delete_btn.pack(side='right', padx=4)
 
     def _edit_mount(self, edit_id):
+        if self.busy:
+            return
         existing = next((Item.from_dict(i) for i in self.settings.get('items', []) if i.get('id') == edit_id), Item())
         dlg = MountDialog(self, existing, self.theme)
         self.wait_window(dlg)
-        if dlg.result:
-            items = [i for i in self.settings.get('items', []) if i.get('id') != dlg.result.id] + [dlg.result.to_dict()]
-            self.settings['items'] = items
-            save_settings(self.root_dir, self.settings)
-            self._render_page()
+        if not dlg.result:
+            return
+        old_item, new_item = existing, dlg.result
+
+        def work(emit, progress):
+            return apply_item_edit(self.root_dir, old_item, new_item, emit)
+
+        def done(payload):
+            self.settings = load_settings(self.root_dir)
+            self._operation_done(payload)
+
+        self.run_async(work, on_done=done, on_error=self._show_async_error)
 
     def _delete_mount(self, item_id):
         if self.busy:
@@ -1522,28 +2044,23 @@ class Console(BaseWindow):
         item = next((Item.from_dict(i) for i in self.settings.get('items', []) if i.get('id') == item_id), None)
         if item is None:
             return
-        if drive_ready(item.drive) and not messagebox.askyesno(
-            APP_TITLE, f'{item.drive}: 当前已挂载，删除前先卸载？', parent=self
-        ):
-            return
-        if not messagebox.askyesno(APP_TITLE, '确认删除该挂载方案？删除后将从配置中移除。', parent=self):
+        mounted = drive_ready(item.drive)
+        tip = (f'{item.drive}: 当前已挂载，删除会先卸载该盘符。\n删除后将从配置中移除，确认删除？'
+               if mounted else '确认删除该挂载方案？删除后将从配置中移除。')
+        if not messagebox.askyesno(APP_TITLE, tip, parent=self):
             return
 
         def work(emit, progress):
-            if drive_ready(item.drive):
-                stop_mount(self.root_dir, item, emit)
-            return {'removed_id': item.id, 'msg': f'已删除方案：{item.name}'}
+            return delete_item(self.root_dir, item, emit)
 
-        def on_done(payload):
-            self.settings['items'] = [
-                i for i in self.settings.get('items', []) if i.get('id') != item.id
-            ]
-            save_settings(self.root_dir, self.settings)
-            self._render_page()
+        def done(payload):
+            self.settings = load_settings(self.root_dir)
+            self._operation_done(payload)
 
-        self.run_async(work, on_done=on_done, on_error=self._show_async_error)
+        self.run_async(work, on_done=done, on_error=self._show_async_error)
 
     def _show_async_error(self, error):
+        self.settings = load_settings(self.root_dir)
         self._pending_operation_status = f'操作失败：{error}'
         messagebox.showerror(APP_TITLE, str(error), parent=self)
         self._render_page()
@@ -1557,33 +2074,33 @@ class Console(BaseWindow):
     def _toggle_mount(self, item):
         if self.busy:
             return
-        if drive_ready(item.drive):
+        if drive_ready(item.drive) or rclone_owner_pids(self.root_dir, item):
             def work(emit, progress):
-                stop_mount(self.root_dir, item, emit)
+                unmount_item(self.root_dir, item, emit)
                 return {'msg': f'已卸载 {item.drive}:'}
-            self.run_async(
-                work,
-                on_done=lambda payload: self._operation_done(payload),
-                on_error=self._show_async_error,
-            )
         else:
             def work(emit, progress):
                 mount_all(self.root_dir, emit, fail_on_partial=True, only_id=item.id)
                 return {'msg': f'已挂载 {item.drive}:'}
-            self.run_async(
-                work,
-                on_done=lambda payload: self._operation_done(payload),
-                on_error=self._show_async_error,
-            )
+        self.run_async(
+            work,
+            on_done=lambda payload: self._operation_done(payload),
+            on_error=self._show_async_error,
+        )
 
     def _operation_done(self, payload):
+        self.settings = load_settings(self.root_dir)
         self._pending_operation_status = payload.get('msg', '操作成功')
         self._render_page()
 
     def _mount_all(self):
+        if self.busy:
+            return
+
         def work(emit, progress):
             r = mount_all(self.root_dir, emit, fail_on_partial=True)
             return {'msg': f'成功 {r["mounted"]} 个，失败 {r["failed"]} 个'}
+
         self.run_async(
             work,
             on_done=lambda payload: self._operation_done(payload),
@@ -1595,17 +2112,7 @@ class Console(BaseWindow):
             return
 
         def work(emit, progress):
-            errors = []
-            for raw in self.settings.get('items', []):
-                item = Item.from_dict(raw)
-                try:
-                    stop_mount(self.root_dir, item, emit)
-                except Exception as exc:
-                    errors.append(f'{item.drive}: {exc}')
-            if errors:
-                raise RuntimeError('部分盘符未能卸载：' + '; '.join(errors))
-            emit('已取消全部挂载')
-            return {'msg': '已取消全部挂载'}
+            return unmount_all(self.root_dir, emit)
 
         self.run_async(
             work,
@@ -1912,6 +2419,11 @@ class MountDialog(tk.Toplevel):
         self.path_var = tk.StringVar(value=item.path)
         self.enabled_var = tk.BooleanVar(value=item.enabled)
 
+        drive_choices = [f'{l}:' for l in available_letters()]
+        current_drive = f'{(item.drive or "Y").rstrip(":").upper()}:'
+        if current_drive not in drive_choices:
+            # 编辑已挂载方案时，当前盘符仍在占用中，也要出现在可选列表里
+            drive_choices.insert(0, current_drive)
         rows = [
             ('方案名称', lambda: ttk.Entry(form, textvariable=self.name_var, width=40)),
             ('网盘类型', lambda: ttk.Combobox(form, textvariable=self.type_var, state='readonly', width=37,
@@ -1920,7 +2432,7 @@ class MountDialog(tk.Toplevel):
             ('账号', lambda: ttk.Entry(form, textvariable=self.user_var, width=40)),
             ('密码', lambda: ttk.Entry(form, textvariable=self.pass_var, show='*', width=40)),
             ('盘符', lambda: ttk.Combobox(form, textvariable=self.drive_var, state='readonly', width=37,
-                                         values=[f'{l}:' for l in available_letters()])),
+                                         values=drive_choices)),
             ('子路径(可选)', lambda: ttk.Entry(form, textvariable=self.path_var, width=40)),
         ]
         for i, (label, make_widget) in enumerate(rows):
@@ -2063,7 +2575,7 @@ def main():
         raise SystemExit(0)
     if '--mount-all' in sys.argv:
         try:
-            mount_all(root, append_engine_log)
+            mount_all(root, lambda text: append_engine_log(root, text))
         except Exception as exc:
             append_engine_log(root, f'自动挂载失败: {exc}')
         raise SystemExit(0)
