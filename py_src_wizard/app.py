@@ -39,7 +39,7 @@ except Exception:
     HAS_WEBVIEW = False
 
 APP_TITLE = '云盘挂载向导'
-APP_VERSION = '1.0.3'
+APP_VERSION = '1.0.4'
 PROJECT_AUTHOR = '陈嘉明'
 PROJECT_GITHUB = 'https://github.com/cjm2004/WindowsMountTool'
 
@@ -1497,13 +1497,96 @@ class BaseWindow(tk.Tk):
         self.events = queue.Queue()
         self.busy = False
         self._poll_after = None
+        self._scroll_host = None
+        self._scroll_canvas = None
+        self._scroll_bar = None
         self._apply_theme_colors()
+        self.bind('<MouseWheel>', self._on_mousewheel, add='+')
 
     def _apply_theme_colors(self):
         c = self.theme.c
         self.configure(bg=c['bg'])
         self.option_add('*Font', (ui_theme.FONT, 10))
         self.theme.apply_glass()
+
+    def _create_scroll_area(self, parent, padx=0, pady=0):
+        """在 parent 内创建带垂直滚动条的页面容器，返回 (内容 Frame, Canvas)。"""
+        c = self.theme.c
+        host = tk.Frame(parent, bg=c['surface'], bd=0, highlightthickness=0)
+        host.pack(fill='both', expand=True, padx=padx, pady=pady)
+        canvas = tk.Canvas(host, bg=c['surface'], bd=0, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(host, orient='vertical', command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side='left', fill='both', expand=True)
+        scrollbar.pack(side='right', fill='y')
+        body = ttk.Frame(canvas, style='Surface.TFrame')
+        window_id = canvas.create_window((0, 0), window=body, anchor='nw')
+
+        def on_body_configure(_event):
+            canvas.configure(scrollregion=canvas.bbox('all'))
+
+        def on_canvas_configure(event):
+            canvas.itemconfigure(window_id, width=event.width)
+            canvas.configure(scrollregion=canvas.bbox('all'))
+
+        body.bind('<Configure>', on_body_configure, add='+')
+        canvas.bind('<Configure>', on_canvas_configure, add='+')
+        self._scroll_host = host
+        self._scroll_canvas = canvas
+        self._scroll_bar = scrollbar
+        return body, canvas
+
+    def _apply_scroll_theme(self):
+        c = self.theme.c
+        for widget in (getattr(self, '_scroll_host', None), getattr(self, '_scroll_canvas', None)):
+            if widget is not None:
+                try:
+                    if widget.winfo_exists():
+                        widget.configure(bg=c['surface'])
+                except tk.TclError:
+                    pass
+
+    def _on_mousewheel(self, event):
+        """整个页面可滚动：仅当指针位于当前滚动区域内时响应滚轮。"""
+        canvas = getattr(self, '_scroll_canvas', None)
+        host = getattr(self, '_scroll_host', None)
+        if canvas is None or host is None:
+            return
+        try:
+            if not canvas.winfo_exists() or not host.winfo_exists():
+                return
+            # 用坐标判断指针是否位于页面区域（比 winfo_containing 更稳定，
+            # 窗口被其他窗口遮挡时也能正确响应）
+            x = getattr(event, 'x_root', None)
+            y = getattr(event, 'y_root', None)
+            if x is None or y is None:
+                return
+            left = host.winfo_rootx()
+            top_y = host.winfo_rooty()
+            right = left + host.winfo_width()
+            bottom_y = top_y + host.winfo_height()
+            if not (left <= x < right and top_y <= y < bottom_y):
+                return
+        except (tk.TclError, AttributeError):
+            return
+        delta = getattr(event, 'delta', 0)
+        if delta:
+            steps = -int(delta / 120)
+            if steps == 0:
+                steps = -1 if delta > 0 else 1
+        else:
+            num = getattr(event, 'num', 0)
+            steps = -1 if num == 4 else (1 if num == 5 else 0)
+        if steps == 0:
+            return
+        try:
+            top, bottom = canvas.yview()
+            if top <= 0.0 and bottom >= 1.0:
+                return
+            canvas.yview_scroll(steps, 'units')
+            return 'break'
+        except tk.TclError:
+            return
 
     def toggle_theme(self):
         self.theme.toggle()
@@ -1658,8 +1741,7 @@ class SetupWizard(BaseWindow):
     def _build_body(self):
         self.card = ttk.Frame(self, style='Surface.TFrame')
         self.card.pack(fill='both', expand=True, padx=32, pady=(0, 12))
-        self.content = ttk.Frame(self.card, style='Surface.TFrame')
-        self.content.pack(fill='both', expand=True, padx=28, pady=22)
+        self.content, _canvas = self._create_scroll_area(self.card, padx=28, pady=22)
 
     def _build_footer(self):
         footer = ttk.Frame(self)
@@ -1940,6 +2022,7 @@ class SetupWizard(BaseWindow):
         self._render_step()
 
     def refresh_theme(self):
+        self._apply_scroll_theme()
         self._render_step()
         self.theme_btn.configure(text='切换到浅色' if self.theme.mode == 'dark' else '切换到深色')
 
@@ -2024,9 +2107,9 @@ class Console(BaseWindow):
         c = self.theme.c
         self.main = ttk.Frame(self, style='Surface.TFrame')
         self.main.pack(side='left', fill='both', expand=True)
-        self.content = ttk.Frame(self.main, style='Surface.TFrame')
-        self.content.pack(fill='both', expand=True, padx=28, pady=24)
-        self._content_root = self.content
+        self._content_root = ttk.Frame(self.main, style='Surface.TFrame')
+        self._content_root.pack(fill='both', expand=True, padx=28, pady=24)
+        self.content = self._content_root
 
     def _switch(self, key):
         self.active = key
@@ -2034,9 +2117,13 @@ class Console(BaseWindow):
         self._render_page()
 
     def _render_page(self):
-        self.content = self._content_root
-        for w in self.content.winfo_children():
+        for w in self._content_root.winfo_children():
             w.destroy()
+        self._scroll_host = None
+        self._scroll_canvas = None
+        self._scroll_bar = None
+        body, _canvas = self._create_scroll_area(self._content_root)
+        self.content = body
         getattr(self, f'_page_{self.active}')()
 
     def _page_heading(self, title, text=''):
@@ -2440,21 +2527,7 @@ class Console(BaseWindow):
             messagebox.showerror(APP_TITLE, f'无法打开捐赠图片：{exc}', parent=self)
 
     def _page_about(self):
-        # 关于页内容较长，使用独立滚动容器兼容小屏和窗口缩放。
-        content_host = self.content
-        scroll_host = tk.Frame(content_host, bg=self.theme.c['surface'], bd=0, highlightthickness=0)
-        scroll_host.pack(fill='both', expand=True)
-        canvas = tk.Canvas(scroll_host, bg=self.theme.c['surface'], bd=0, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(scroll_host, orient='vertical', command=canvas.yview)
-        canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.pack(side='left', fill='both', expand=True)
-        scrollbar.pack(side='right', fill='y')
-        body = ttk.Frame(canvas, style='Surface.TFrame')
-        window_id = canvas.create_window((0, 0), window=body, anchor='nw')
-        body.bind('<Configure>', lambda _event: canvas.configure(scrollregion=canvas.bbox('all')), add='+')
-        canvas.bind('<Configure>', lambda event: canvas.itemconfigure(window_id, width=event.width), add='+')
-        canvas.bind('<MouseWheel>', lambda event: canvas.yview_scroll(int(-event.delta / 120), 'units'), add='+')
-        self.content = body
+        # 所有控制台页面统一由 _render_page 的滚动容器承载，这里直接输出内容。
         self._page_heading('关于', '感谢每一位使用、反馈和支持云盘挂载向导的朋友。')
 
         intro = ui_theme.glass_frame(self.content, self.theme, elevated=True)
